@@ -1,9 +1,24 @@
 {
   "name": "@iridensity_gray/dsh-session-notify",
-  "version": "0.1.0",
-  "description": "Notifies you when a DSH conversation pauses: a Windows toast, a short chime and an on-screen card for questions, approvals, finished turns, idle sessions, errors and interruptions.",
+  "version": "2.0.1",
   "type": "module",
-  "main": "index.js",
+  "description": "Windows notification, sound and on-screen card whenever a Harness conversation pauses: a turn finished, a question or approval awaits you, an error, or an idle session.",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "harness",
+    "notification",
+    "desktop"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IridensityGray/dsh-session-notify.git"
+  },
+  "homepage": "https://github.com/IridensityGray/dsh-session-notify#readme",
+  "bugs": {
+    "url": "https://github.com/IridensityGray/dsh-session-notify/issues"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -15,32 +30,11 @@
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",
+    "docs",
     "icon.svg",
-    "docs/DETAIL.md",
-    "docs/DETAIL.zh.md",
     "README.md",
-    "README.zh.md",
     "LICENSE"
   ],
-  "keywords": [
-    "dsh",
-    "deepseek-harness",
-    "dsh-plugin",
-    "plugin",
-    "notifications",
-    "desktop-notifications",
-    "productivity"
-  ],
-  "author": "BDJC",
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/IridensityGray/dsh-session-notify.git"
-  },
-  "homepage": "https://github.com/IridensityGray/dsh-session-notify#readme",
-  "bugs": {
-    "url": "https://github.com/IridensityGray/dsh-session-notify/issues"
-  },
   "engines": {
     "dsh": ">=0.2.2-rc.5"
   },

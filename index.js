@@ -14,7 +14,7 @@
  */
 
 import { spawn } from 'node:child_process'
-import { existsSync, copyFileSync } from 'node:fs'
+import { appendFileSync, existsSync, copyFileSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, basename } from 'node:path'
 
@@ -23,6 +23,22 @@ export const name = 'session-notify'
 
 /** `sessionProjections` is optional; the rest is plain Host event observation. */
 export const inject = []
+
+/**
+ * Append one diagnostic line to the plugin's log.
+ *
+ * Every reminder decision is recorded here, including the skipped ones and
+ * why. Reading it is the only way to tell a restore/replay guard apart from a
+ * real pause when a launch behaves unexpectedly.
+ * @param {string} line - text to append.
+ */
+function trace(line) {
+  try {
+    const dir = join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'Harness Notify')
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+    appendFileSync(join(dir, 'notify.log'), `${new Date().toISOString().slice(11, 23)} ${line}\n`, 'utf8')
+  } catch { /* logging never blocks a reminder */ }
+}
 
 /** Reminder kinds and their display labels. */
 const LABELS = {
@@ -55,6 +71,12 @@ function createState() {
     lastUserText: '',
     assistantText: '',
     idleTimer: null,
+    /**
+     * Log length this Session already had when the plugin first saw it.
+     * Events at or below it belong to history (restore, crash repair, fork
+     * closers) and must not be announced as fresh reminders.
+     */
+    baselineSeq: -1,
     announced: new Set(),
   }
 }
@@ -290,9 +312,28 @@ export function apply(ctx, rawConfig = {}) {
     idleMinutes: rawConfig.idleMinutes ?? 5,
     // Send reminders even while the Harness window is in front.
     whenPresent: rawConfig.whenPresent ?? true,
+    /**
+     * Quiet window after load, in milliseconds.
+     *
+     * A launch restores every Session, replays its history into `session/event`
+     * and appends crash-repair closers, all of which look like fresh activity.
+     * Nothing is announced during this window; real work never finishes inside it.
+     */
+    startupGraceMs: rawConfig.startupGraceMs ?? 30_000,
   }
   const states = new Map()
   let ready = false
+  /**
+   * When this plugin started.
+   *
+   * A Harness launch restores every Session, replays its history into
+   * `session/event` and appends crash-repair `turn/end` closers. Those look
+   * exactly like fresh activity, so reminders stay silent for a short window
+   * after load; real work never finishes inside it.
+   */
+  const activatedAt = Date.now()
+  const GRACE_MS = Number(config.startupGraceMs) >= 0 ? Number(config.startupGraceMs) : 30_000
+  trace(`=== plugin loaded, grace=${GRACE_MS}ms ===`)
 
   /** Title of a Session for display: its durable title, else its folder name. */
   function titleOf(session, state) {
@@ -338,12 +379,26 @@ export function apply(ctx, rawConfig = {}) {
    * @param {object} [extra] - failure details for `failed`.
    */
   function announce(session, kind, extra) {
-    if (config[kind] !== true) return
+    if (config[kind] !== true) {
+      trace(`skip ${kind}: disabled in config`)
+      return
+    }
+    // Startup grace: a launch restores every Session, replays its history and
+    // appends crash-repair closers. Announcing those is what made the reminder
+    // fire on every start, so nothing is announced this early.
+    const elapsed = Date.now() - activatedAt
+    if (elapsed < GRACE_MS) {
+      trace(`skip ${kind}: startup grace (${elapsed}ms < ${GRACE_MS}ms)`)
+      return
+    }
     const id = String(session?.header?.id ?? session?.id ?? '')
     const state = states.get(id) ?? createState()
     states.set(id, state)
     // A page-free Host still should not replay history as fresh reminders.
-    if (!ready && kind !== 'question' && kind !== 'approval') return
+    if (!ready && kind !== 'question' && kind !== 'approval') {
+      trace(`skip ${kind}: plugin not ready`)
+      return
+    }
     const stamp = `${kind}|${state.turn}`
     if (state.announced.has(stamp)) return
     state.announced.add(stamp)
@@ -352,13 +407,17 @@ export function apply(ctx, rawConfig = {}) {
     const title = titleOf(session, state)
     const body = bodyOf(kind, state, extra)
     const line = `${LABELS[kind]} · ${title}`
+    trace(`SEND ${kind} turn=${state.turn} session=${id} :: ${line}`)
     void deliver(line, body)
   }
 
   /** Deliver one reminder: notification plus chime. */
   async function deliver(title, body) {
     try {
-      if (!config.whenPresent && await isHarnessInFront()) return
+      if (!config.whenPresent && await isHarnessInFront()) {
+        trace(`supressed while Harness is in front: ${title}`)
+        return
+      }
       const results = await Promise.all([
         showNotification(title, body),
         (async () => {
@@ -367,8 +426,10 @@ export function apply(ctx, rawConfig = {}) {
         })(),
       ])
       const errors = results.filter(text => text !== '')
+      trace(`delivered: ${title} :: ${errors.length === 0 ? 'ok' : errors.join('; ')}`)
       if (errors.length > 0) ctx.logger?.warn?.(`session-notify: ${errors.join('; ')}`)
     } catch (error) {
+      trace(`deliver failed: ${error instanceof Error ? error.message : String(error)}`)
       ctx.logger?.warn?.(`session-notify: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
@@ -394,7 +455,14 @@ export function apply(ctx, rawConfig = {}) {
     const id = String(session?.header?.id ?? session?.id ?? '')
     const state = states.get(id) ?? createState()
     states.set(id, state)
+    // History replay guard: anything at or below the log length this Session
+    // already had is restore/replay, not new activity.
+    const seq = Number(event?.seq)
+    if (state.baselineSeq >= 0 && Number.isFinite(seq) && seq <= state.baselineSeq) return
     const data = event?.data ?? {}
+    if (event?.type === 'turn/end') {
+      trace(`turn/end seq=${seq} baseline=${state.baselineSeq} reason=${data.reason?.kind ?? '?'}`)
+    }
     switch (event?.type) {
       case 'turn/start':
         state.turn = Number(data.turn ?? state.turn + 1)
@@ -444,9 +512,15 @@ export function apply(ctx, rawConfig = {}) {
         const kind = data.reason?.kind ?? 'completed'
         state.runningTurn = false
         state.failed = kind === 'error'
+        // `interrupted` closes a turn that was still open when the process died,
+        // and `forked` closes one at a fork boundary. Both are written by recovery
+        // paths rather than by the user stopping work, so neither is announced.
         if (kind === 'error') announce(session, 'failed', data.reason?.error)
         else if (kind === 'completed') announce(session, 'completed')
         else if (kind === 'aborted' || kind === 'max-tokens') announce(session, 'interrupted')
+        else if (kind === 'interrupted' || kind === 'forked') {
+          // Recovery closers only feed the idle timer; no reminder.
+        }
         armIdle(session, state)
         return
       }
@@ -456,9 +530,20 @@ export function apply(ctx, rawConfig = {}) {
   }, { global: true })
 
   // ---- lifecycle --------------------------------------------------------
+  /**
+   * Record a Session's restored log length as its replay baseline.
+   *
+   * `session/created` runs after the history is loaded and before new activity,
+   * which is exactly the cut that separates "already happened" from "happening
+   * now". A Session first seen mid-turn keeps `baselineSeq = -1` and tracks
+   * events normally, because nothing of its past reached this plugin.
+   */
   ctx.on('session/created', (session) => {
     const id = String(session?.header?.id ?? session?.id ?? '')
-    if (!states.has(id)) states.set(id, createState())
+    const state = states.get(id) ?? createState()
+    const length = Number(session?.seq)
+    if (Number.isFinite(length) && length >= 0) state.baselineSeq = length
+    states.set(id, state)
   }, { global: true })
 
   ctx.on('session/disposed', (session) => {

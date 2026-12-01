@@ -1,15 +1,25 @@
-# Session-notify bundle. The Host half receives notification requests and shows
-# the Windows toast and sound; the Client half draws the on-screen cards.
+# 对话停止提醒 bundle。
+#
+# Host 侧一行插件：它直接在 Host 进程里监听所有会话的持久化事件，
+# 判定「等你选择 / 等你授权 / 已完成 / 出错 / 已中断 / 等你输入」，
+# 然后自己弹 Windows 通知并播放提示音——不经过浏览器，页面没刷新也不影响。
 - insert:
     - id: session-notify
       name: '@iridensity_gray/dsh-session-notify'
       config:
-        # Windows toast notification.
-        toast: true
-        # System sound.
-        sound: true
-        # Remind while the window is focused: off = never, window = only when the
-        # window is not visible, any = always.
-        whenPresent: 'off'
-        # Minimum gap between two alerts for the same session.
-        minGapMs: 3000
+        # 任务完成时提醒。
+        completed: true
+        # 助手提问、需要你选择时提醒。
+        question: true
+        # 权限/审批提示等待你决定时提醒。
+        approval: true
+        # 本轮以错误结束时提醒。
+        failed: true
+        # 本轮被中止或撞到输出上限时提醒。
+        interrupted: true
+        # 会话空闲超过 idleMinutes 仍无输入时提醒。
+        idle: true
+        idleMinutes: 5
+        # 启动宽限期（毫秒）：Harness 启动会恢复并重放历史会话，
+        # 这段时间内不提醒，避免每次开 Harness 都误报。
+        startupGraceMs: 30000

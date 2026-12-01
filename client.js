@@ -17,7 +17,7 @@
  */
 
 window.__ModuleLoader__.load({
-  id: '@iridensity_gray/dsh-session-notify',
+  id: '@local/dsh-session-notify',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -124,6 +124,24 @@ window.__ModuleLoader__.load({
         assistantText: '',
         lastSeq: -1,
         questionProjection: undefined,
+        /**
+         * Question call ids this page already knew about.
+         *
+         * A reload binds to Sessions that still hold unanswered questions from
+         * before, and those must not be announced as if the agent had just
+         * asked. Whatever is answerable at bind time is recorded here once.
+         */
+        knownQuestions: new Set(),
+        /** Whether the pre-existing approval was already observed at bind time. */
+        knownApproval: undefined,
+        /**
+         * Whether any question projection has been received yet.
+         *
+         * The projection arrives asynchronously, so a bind-time snapshot can be
+         * empty even when the Session already holds unanswered questions. The
+         * first projection is therefore adopted wholesale instead of announced.
+         */
+        projectionSeen: false,
       }
     }
 
@@ -232,6 +250,16 @@ window.__ModuleLoader__.load({
       const watched = new Map()
       const previousRunning = new Map()
       let primed = false
+      /**
+       * Page load time and its quiet window.
+       *
+       * A reload binds to every Session at once: the catalog arrives, each bound
+       * Session replays its window, and projections land asynchronously. All of
+       * that reads as fresh activity, so nothing is drawn for a short window.
+       * Real pauses during a session never begin inside it.
+       */
+      const loadedAt = Date.now()
+      const STARTUP_GRACE_MS = 15_000
 
       const settings = () => settingsStore.getSnapshot()
 
@@ -264,6 +292,11 @@ window.__ModuleLoader__.load({
         const trace = (...parts) => {
           const log = globalThis['dsh-session-notify']?.trace
           if (typeof log === 'function') log(sessionId, kind, parts.join(' '))
+        }
+        const elapsed = Date.now() - loadedAt
+        if (elapsed < STARTUP_GRACE_MS) {
+          trace(`skipped: startup grace (${elapsed}ms < ${STARTUP_GRACE_MS}ms)`)
+          return false
         }
         if (row === undefined) {
           trace('skipped: no catalog row')
@@ -370,6 +403,16 @@ window.__ModuleLoader__.load({
         if (session === undefined || typeof session.eventSource?.subscribe !== 'function') return
         rebuild(sessionId)
 
+        // Bind-time snapshot: whatever is already answerable belongs to history.
+        // Without this, every page load re-announced questions and approvals
+        // that were sitting unanswered before the reload.
+        {
+          const fold = folds.get(sessionId) ?? createFold()
+          for (const question of questionFacts(fold)) fold.knownQuestions.add(question.callId)
+          fold.knownApproval = fold.pendingApproval?.id
+          folds.set(sessionId, fold)
+        }
+
         const consume = (fresh) => {
           const fold = folds.get(sessionId) ?? createFold()
           const verdicts = []
@@ -407,10 +450,36 @@ window.__ModuleLoader__.load({
           const seq = Number(event.seq)
           if (Number.isFinite(seq)) known.add(seq)
         }
+        /**
+         * Whether this binding has already absorbed a non-empty window.
+         *
+         * A Session's event window loads lazily: opening a conversation binds an
+         * empty window first and only then fills it with history. Without this
+         * flag every one of those historical events looked new, so simply opening
+         * a conversation announced its last finished turn.
+         */
+        let windowPrimed = known.size > 0
 
         const onEvents = () => {
+          const events = currentEvents(session)
+          // First non-empty window: adopt it as history and stay silent.
+          if (!windowPrimed) {
+            if (events.length === 0) return
+            windowPrimed = true
+            rebuild(sessionId)
+            const fold = folds.get(sessionId)
+            if (fold !== undefined) {
+              for (const question of questionFacts(fold)) fold.knownQuestions.add(question.callId)
+              fold.knownApproval = fold.pendingApproval?.id
+            }
+            for (const event of events) {
+              const seq = Number(event.seq)
+              if (Number.isFinite(seq)) known.add(seq)
+            }
+            return
+          }
           const fresh = []
-          for (const event of currentEvents(session)) {
+          for (const event of events) {
             const seq = Number(event.seq)
             if (Number.isFinite(seq)) {
               if (known.has(seq)) continue
@@ -420,15 +489,30 @@ window.__ModuleLoader__.load({
           }
           if (fresh.length > 0) consume(fresh)
           const fold = folds.get(sessionId)
-          if (fold !== undefined && fold.pendingApproval !== null) announce(sessionId, 'approval')
+          // Only an approval this page has not seen before counts as new.
+          if (fold !== undefined && fold.pendingApproval !== null
+            && fold.pendingApproval.id !== fold.knownApproval) {
+            fold.knownApproval = fold.pendingApproval.id
+            announce(sessionId, 'approval')
+          }
         }
 
         const onQuestions = () => {
           const fold = folds.get(sessionId) ?? createFold()
-          const before = questionFacts(fold).length > 0
-          fold.questionProjection = session.projections.faceOf('userQuestions').getSnapshot()
+          const projection = session.projections.faceOf('userQuestions').getSnapshot()
+          fold.questionProjection = projection
           const questions = questionFacts(fold)
-          if (questions.length > 0 && !before) announce(sessionId, 'question')
+          // The first projection of a freshly bound Session describes what was
+          // already waiting; adopt it silently instead of announcing it. An
+          // absent projection is not "seen" yet — the feed is asynchronous, and
+          // marking it early made the first real frame look like new questions.
+          const firstProjection = !fold.projectionSeen
+          if (projection !== undefined) fold.projectionSeen = true
+          const fresh = firstProjection
+            ? []
+            : questions.filter(question => !fold.knownQuestions.has(question.callId))
+          for (const question of questions) fold.knownQuestions.add(question.callId)
+          if (fresh.length > 0) announce(sessionId, 'question')
         }
 
         const offEvents = session.eventSource.subscribe(onEvents)
